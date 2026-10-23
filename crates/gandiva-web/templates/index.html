@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% block title %}Gandiva — Engagements{% endblock %}
+
+{% block content %}
+  <h1>New Engagement</h1>
+  <div class="card">
+    <form method="post" action="/campaigns">
+      <label>Targets (comma-separated; CIDR blocks allowed)
+        <input name="targets" placeholder="127.0.0.1:3000,10.0.0.0/30" required>
+      </label>
+      <label>Scope (must cover every target, or it will be blocked and logged)
+        <input name="scope" placeholder="127.0.0.1,localhost" required>
+      </label>
+      <label>Max concurrency
+        <input name="max_concurrency" type="number" value="5" min="1">
+      </label>
+      <button type="submit">Start Engagement</button>
+    </form>
+  </div>
+
+  <h2>Campaigns</h2>
+  <table>
+    <tr><th>ID</th><th>Targets</th><th>Status</th></tr>
+    {% for c in campaigns %}
+    <tr>
+      <td><a href="/campaigns/{{ c.id }}">{{ c.id }}</a></td>
+      <td>{{ c.targets_spec }}</td>
+      <td><span class="badge status-{{ c.status }}">{{ c.status }}</span></td>
+    </tr>
+    {% endfor %}
+  </table>
+{% endblock %}

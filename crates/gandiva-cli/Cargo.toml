@@ -1,0 +1,21 @@
+[package]
+name = "gandiva-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gandiva"
+path = "src/main.rs"
+
+[dependencies]
+gandiva-core = { path = "../gandiva-core" }
+gandiva-model = { path = "../gandiva-model" }
+gandiva-agent = { path = "../gandiva-agent" }
+gandiva-web = { path = "../gandiva-web" }
+clap.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true

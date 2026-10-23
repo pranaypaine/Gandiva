@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+
+{% block title %}Report — Campaign {{ id }}{% endblock %}
+
+{% block content %}
+  <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+  <p><a class="back-link" href="/campaigns/{{ id }}">&larr; back to campaign</a></p>
+
+  <div class="report-header">
+    <h1>Gandiva Engagement Report</h1>
+    <p class="meta">Campaign {{ id }} &middot; Generated {{ generated_at }}</p>
+    <p class="meta"><strong>Targets:</strong> {{ targets_spec }} &middot; <strong>Scope:</strong> {{ scope_spec }}</p>
+  </div>
+
+  <h2>Executive Summary</h2>
+  {% if total_findings == 0 %}
+  <p>No findings were confirmed during this engagement.</p>
+  {% else %}
+  <p>{{ total_findings }} finding(s) were identified across the assessed target(s).</p>
+  <div class="summary-counts">
+    {% for s in severity_summary %}
+    <span class="badge {{ s.class }}">{{ s.label }}: {{ s.count }}</span>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <h2>Attack Path</h2>
+  <div id="graph"></div>
+
+  <h2>Technical Findings</h2>
+  {% for f in findings %}
+  <div class="finding-block">
+    <h3>{{ f.title }} <span class="badge {{ f.severity_class }}">{{ f.severity }}</span></h3>
+    <dl>
+      <dt>Target</dt><dd>{{ f.target }}</dd>
+      <dt>Category</dt><dd>{{ f.category }}</dd>
+      <dt>Evidence</dt><dd>{{ f.evidence }}</dd>
+    </dl>
+    <p><strong>Reproduction:</strong></p>
+    <ol>
+      {% for step in f.reproduction %}
+      <li>{{ step }}</li>
+      {% endfor %}
+    </ol>
+  </div>
+  {% endfor %}
+
+  <script>
+    async function loadGraph() {
+      const res = await fetch('/campaigns/{{ id }}/graph.json');
+      const data = await res.json();
+      const nodes = new vis.DataSet(data.nodes.map(n => ({ id: n.id, label: n.label })));
+      const edges = new vis.DataSet(data.edges.map(e => ({ from: e.from, to: e.to, arrows: 'to' })));
+      new vis.Network(document.getElementById('graph'), { nodes, edges }, {});
+    }
+    loadGraph();
+  </script>
+{% endblock %}

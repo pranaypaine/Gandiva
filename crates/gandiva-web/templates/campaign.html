@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+
+{% block title %}Campaign {{ id }}{% endblock %}
+
+{% block content %}
+  <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+  <p><a class="back-link" href="/">&larr; back to campaigns</a></p>
+  <h1>Campaign {{ id }}</h1>
+  <div class="card">
+    <p><strong>Targets:</strong> {{ targets_spec }}</p>
+    <p><strong>Scope:</strong> {{ scope_spec }}</p>
+    <p><strong>Status:</strong> <span id="status" class="badge status-{{ status }}">{{ status }}</span></p>
+    {% if status == "completed" %}
+    <a class="report-link" href="/campaigns/{{ id }}/report">View Full Report &rarr;</a>
+    {% endif %}
+  </div>
+
+  <h2>Targets</h2>
+  <table>
+    <tr><th>Target</th><th>Status</th></tr>
+    {% for t in targets %}
+    <tr><td>{{ t.target }}</td><td><span class="badge {{ t.status_class }}">{{ t.status }}</span></td></tr>
+    {% endfor %}
+  </table>
+
+  <h2>Findings</h2>
+  <table>
+    <tr><th>Target</th><th>Severity</th><th>Title</th></tr>
+    {% for f in findings %}
+    <tr><td>{{ f.target }}</td><td><span class="badge {{ f.severity_class }}">{{ f.severity }}</span></td><td>{{ f.title }}</td></tr>
+    {% endfor %}
+  </table>
+
+  <h2>Attack Path</h2>
+  <div id="graph"></div>
+
+  <h2>Live Log</h2>
+  <pre id="log"></pre>
+
+  <script>
+    async function loadGraph() {
+      const res = await fetch('/campaigns/{{ id }}/graph.json');
+      const data = await res.json();
+      const nodes = new vis.DataSet(data.nodes.map(n => ({ id: n.id, label: n.label })));
+      const edges = new vis.DataSet(data.edges.map(e => ({ from: e.from, to: e.to, arrows: 'to' })));
+      new vis.Network(document.getElementById('graph'), { nodes, edges }, {});
+    }
+    loadGraph();
+
+    const log = document.getElementById('log');
+    const evtSource = new EventSource('/campaigns/{{ id }}/events');
+    evtSource.onmessage = (e) => {
+      log.textContent += e.data + "\n";
+      log.scrollTop = log.scrollHeight;
+      if (e.data.includes('FindingAdded')) {
+        loadGraph();
+      }
+      if (e.data.includes('TargetCompleted') || e.data.includes('TargetFailed')) {
+        loadGraph();
+        setTimeout(() => location.reload(), 1500);
+      }
+    };
+  </script>
+{% endblock %}

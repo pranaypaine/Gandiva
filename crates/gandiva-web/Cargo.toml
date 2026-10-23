@@ -1,0 +1,25 @@
+[package]
+name = "gandiva-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gandiva-core = { path = "../gandiva-core" }
+gandiva-agent = { path = "../gandiva-agent" }
+gandiva-model = { path = "../gandiva-model" }
+axum.workspace = true
+askama.workspace = true
+tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
