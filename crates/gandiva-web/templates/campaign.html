@@ -12,6 +12,12 @@
     <p><strong>Status:</strong> <span id="status" class="badge status-{{ status }}">{{ status }}</span></p>
     {% if status == "completed" %}
     <a class="report-link" href="/campaigns/{{ id }}/report">View Full Report &rarr;</a>
+    <p class="meta">
+      <strong>Export:</strong>
+      <a href="/campaigns/{{ id }}/executive.md">Executive (.md)</a> &middot;
+      <a href="/campaigns/{{ id }}/report.md">Technical (.md)</a> &middot;
+      <a href="/campaigns/{{ id }}/export.csv">Findings (.csv)</a>
+    </p>
     {% endif %}
   </div>
 

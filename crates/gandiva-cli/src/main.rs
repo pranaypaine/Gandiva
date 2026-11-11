@@ -4,8 +4,12 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use gandiva_agent::{run_campaign, CampaignConfig};
-use gandiva_core::{build_attack_graph, render_markdown, FindingsStore, Scope};
-use gandiva_model::{ModelBackend, StubModelBackend};
+use gandiva_core::{
+    build_attack_graph, findings_to_csv, render_executive_markdown, render_markdown, FindingsStore,
+    Scope,
+};
+use gandiva_model::{ClaudeModelBackend, ModelBackend, StubModelBackend};
+use tracing::info;
 
 #[derive(Parser)]
 #[command(
@@ -116,7 +120,16 @@ async fn engage(
     max_hosts: usize,
 ) -> anyhow::Result<()> {
     let scope = Scope::parse(&scope_spec);
-    let model: Arc<dyn ModelBackend> = Arc::new(StubModelBackend::with_responses(vec!["run"]));
+    let model: Arc<dyn ModelBackend> = match ClaudeModelBackend::from_env() {
+        Some(backend) => {
+            info!("using live Claude model backend for decisioning");
+            Arc::new(backend)
+        }
+        None => {
+            info!("ANTHROPIC_API_KEY not set; using deterministic stub backend");
+            Arc::new(StubModelBackend::with_responses(vec!["run"]))
+        }
+    };
     let config = CampaignConfig {
         scope,
         max_concurrency,
@@ -149,6 +162,15 @@ async fn engage(
         serde_json::to_string_pretty(&graph)?,
     )?;
     std::fs::write(&report_path, render_markdown(store.all(), Some(&graph)))?;
+    // Executive tier + CSV export alongside the technical report.
+    std::fs::write(
+        report_path.with_file_name("executive.md"),
+        render_executive_markdown(store.all()),
+    )?;
+    std::fs::write(
+        report_path.with_file_name("findings.csv"),
+        findings_to_csv(store.all()),
+    )?;
 
     if !failures.is_empty() {
         eprintln!("{} target(s) failed:", failures.len());
@@ -169,12 +191,19 @@ async fn engage(
 
 fn report_generate(findings_path: PathBuf, output: PathBuf) -> anyhow::Result<()> {
     let store = FindingsStore::load_or_create(&findings_path)?;
-    let markdown = render_markdown(store.all(), None);
 
     std::fs::create_dir_all(&output)?;
     let report_path = output.join("report.md");
-    std::fs::write(&report_path, markdown)?;
+    std::fs::write(&report_path, render_markdown(store.all(), None))?;
+    std::fs::write(
+        output.join("executive.md"),
+        render_executive_markdown(store.all()),
+    )?;
+    std::fs::write(output.join("findings.csv"), findings_to_csv(store.all()))?;
 
-    println!("Report written to {}", report_path.display());
+    println!(
+        "Reports written to {} (report.md, executive.md, findings.csv)",
+        output.display()
+    );
     Ok(())
 }

@@ -5,30 +5,41 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use askama::Template;
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, Path, Request, State};
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
-use axum::response::{Html, IntoResponse, Redirect};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use gandiva_agent::{run_campaign, CampaignConfig, TargetResult};
+use gandiva_agent::{run_campaign, CampaignConfig};
 use gandiva_core::{
-    build_attack_graph, severity_counts, severity_css_class, severity_label, AttackGraph,
-    EngagementEvent, Scope,
+    build_attack_graph, findings_to_csv, render_executive_markdown, render_markdown,
+    severity_counts, severity_css_class, severity_label, AttackGraph, EngagementEvent, Finding,
+    Scope,
 };
-use gandiva_model::{ModelBackend, StubModelBackend};
-use serde::Deserialize;
+use gandiva_model::{ClaudeModelBackend, ModelBackend, StubModelBackend};
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum CampaignStatus {
     Running,
     Completed,
     Failed,
+}
+
+impl CampaignStatus {
+    /// Terminal states are the only ones worth persisting — a `Running`
+    /// campaign cannot be resumed across a restart, so it isn't saved.
+    fn is_terminal(self) -> bool {
+        !matches!(self, CampaignStatus::Running)
+    }
 }
 
 impl fmt::Display for CampaignStatus {
@@ -42,29 +53,183 @@ impl fmt::Display for CampaignStatus {
     }
 }
 
+/// Per-target outcome in a normalized, serializable shape. Replaces the
+/// agent crate's `TargetResult` inside the record so the whole campaign can
+/// be persisted to disk without making the engagement state serializable.
+#[derive(Clone, Serialize, Deserialize)]
+struct TargetOutcome {
+    target: String,
+    error: Option<String>,
+    findings: Vec<Finding>,
+}
+
 struct CampaignRecord {
     id: Uuid,
     targets_spec: String,
     scope_spec: String,
-    #[allow(dead_code)]
     created_at: DateTime<Utc>,
     status: CampaignStatus,
-    target_results: Vec<TargetResult>,
+    targets: Vec<TargetOutcome>,
     graph: AttackGraph,
     sender: broadcast::Sender<EngagementEvent>,
+}
+
+impl CampaignRecord {
+    fn all_findings(&self) -> Vec<Finding> {
+        self.targets
+            .iter()
+            .flat_map(|t| t.findings.iter().cloned())
+            .collect()
+    }
+}
+
+/// On-disk form of a terminal campaign. The broadcast sender and in-flight
+/// state are intentionally dropped — only results survive a restart.
+#[derive(Serialize, Deserialize)]
+struct PersistedCampaign {
+    id: Uuid,
+    targets_spec: String,
+    scope_spec: String,
+    created_at: DateTime<Utc>,
+    status: CampaignStatus,
+    targets: Vec<TargetOutcome>,
+    graph: AttackGraph,
+}
+
+impl PersistedCampaign {
+    fn from_record(r: &CampaignRecord) -> Self {
+        PersistedCampaign {
+            id: r.id,
+            targets_spec: r.targets_spec.clone(),
+            scope_spec: r.scope_spec.clone(),
+            created_at: r.created_at,
+            status: r.status,
+            targets: r.targets.clone(),
+            graph: r.graph.clone(),
+        }
+    }
+
+    fn into_record(self) -> CampaignRecord {
+        let (sender, _rx) = broadcast::channel(16);
+        CampaignRecord {
+            id: self.id,
+            targets_spec: self.targets_spec,
+            scope_spec: self.scope_spec,
+            created_at: self.created_at,
+            status: self.status,
+            targets: self.targets,
+            graph: self.graph,
+            sender,
+        }
+    }
+}
+
+/// Optional HTTP Basic credentials guarding the dashboard. When unset the
+/// dashboard is open (single-operator localhost default); when set, every
+/// route requires the credentials.
+#[derive(Clone)]
+struct BasicAuth {
+    expected_header: String,
+}
+
+impl BasicAuth {
+    fn new(user: &str, password: &str) -> Self {
+        BasicAuth {
+            expected_header: format!("Basic {}", base64_encode(format!("{user}:{password}"))),
+        }
+    }
+
+    /// Reads credentials from `GANDIVA_DASHBOARD_PASSWORD` (and optional
+    /// `GANDIVA_DASHBOARD_USER`, default `operator`). Returns `None` when no
+    /// password is configured.
+    fn from_env() -> Option<Self> {
+        let password = std::env::var("GANDIVA_DASHBOARD_PASSWORD").ok()?;
+        if password.trim().is_empty() {
+            return None;
+        }
+        let user = std::env::var("GANDIVA_DASHBOARD_USER").unwrap_or_else(|_| "operator".into());
+        Some(BasicAuth::new(&user, &password))
+    }
 }
 
 struct AppState {
     campaigns: RwLock<HashMap<Uuid, CampaignRecord>>,
     model: Arc<dyn ModelBackend>,
     reports_root: PathBuf,
+    store_path: PathBuf,
+    auth: Option<BasicAuth>,
+}
+
+impl AppState {
+    /// Writes every terminal campaign to the JSON store. Best-effort: a
+    /// write failure is logged, never fatal to a scan.
+    fn persist(&self) {
+        let campaigns = self.campaigns.read().unwrap();
+        let persisted: Vec<PersistedCampaign> = campaigns
+            .values()
+            .filter(|c| c.status.is_terminal())
+            .map(PersistedCampaign::from_record)
+            .collect();
+        drop(campaigns);
+
+        if let Some(parent) = self.store_path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                tracing::warn!(%error, "could not create campaign store directory");
+                return;
+            }
+        }
+        match serde_json::to_string_pretty(&persisted) {
+            Ok(raw) => {
+                if let Err(error) = std::fs::write(&self.store_path, raw) {
+                    tracing::warn!(%error, "could not persist campaigns");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not serialize campaigns"),
+        }
+    }
+}
+
+/// Minimal base64 (standard alphabet) encoder, used only to precompute the
+/// expected `Authorization` header. Avoids pulling in a crate for one use.
+fn base64_encode(input: impl AsRef<[u8]>) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_ref();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18 & 63) as usize] as char);
+        out.push(ALPHABET[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Binds and serves the dashboard. Binds to `addr` as given — callers should
 /// default to `127.0.0.1` for safety, since this is a pentesting tool's
 /// control plane, not something to expose publicly in this milestone.
 pub async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
-    let app = build_router(default_state());
+    let state = default_state();
+    if state.auth.is_some() {
+        tracing::info!("dashboard HTTP Basic auth is enabled");
+    } else {
+        tracing::warn!(
+            "dashboard has no authentication (set GANDIVA_DASHBOARD_PASSWORD to enable); \
+             keep it bound to localhost"
+        );
+    }
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "gandiva dashboard listening");
     axum::serve(listener, app).await?;
@@ -72,11 +237,36 @@ pub async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
 }
 
 fn default_state() -> Arc<AppState> {
+    let store_path = PathBuf::from("./reports/web/campaigns.json");
+    let model: Arc<dyn ModelBackend> = match ClaudeModelBackend::from_env() {
+        Some(backend) => Arc::new(backend),
+        None => Arc::new(StubModelBackend::with_responses(vec!["run"])),
+    };
     Arc::new(AppState {
-        campaigns: RwLock::new(HashMap::new()),
-        model: Arc::new(StubModelBackend::with_responses(vec!["run"])),
+        campaigns: RwLock::new(load_campaigns(&store_path)),
+        model,
         reports_root: PathBuf::from("./reports/web"),
+        store_path,
+        auth: BasicAuth::from_env(),
     })
+}
+
+/// Loads persisted terminal campaigns at startup. A missing or unreadable
+/// store simply yields an empty dashboard.
+fn load_campaigns(path: &PathBuf) -> HashMap<Uuid, CampaignRecord> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    if raw.trim().is_empty() {
+        return HashMap::new();
+    }
+    match serde_json::from_str::<Vec<PersistedCampaign>>(&raw) {
+        Ok(list) => list.into_iter().map(|p| (p.id, p.into_record())).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "could not load persisted campaigns; starting empty");
+            HashMap::new()
+        }
+    }
 }
 
 fn build_router(state: Arc<AppState>) -> Router {
@@ -86,9 +276,38 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/campaigns", post(create_campaign))
         .route("/campaigns/:id", get(campaign_detail))
         .route("/campaigns/:id/report", get(campaign_report))
+        .route("/campaigns/:id/export.csv", get(campaign_export_csv))
+        .route(
+            "/campaigns/:id/executive.md",
+            get(campaign_export_executive),
+        )
+        .route("/campaigns/:id/report.md", get(campaign_export_technical))
         .route("/campaigns/:id/events", get(campaign_events))
         .route("/campaigns/:id/graph.json", get(campaign_graph))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
         .with_state(state)
+}
+
+/// Enforces HTTP Basic auth when the dashboard is configured with a
+/// password. A no-op when `auth` is `None`.
+async fn auth_layer(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let Some(auth) = &state.auth else {
+        return next.run(request).await;
+    };
+    let provided = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if provided == Some(auth.expected_header.as_str()) {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"gandiva\"")],
+            "authentication required",
+        )
+            .into_response()
+    }
 }
 
 async fn style_css() -> impl IntoResponse {
@@ -136,17 +355,23 @@ struct FindingRow {
 
 async fn index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let campaigns = state.campaigns.read().unwrap();
-    let mut summaries: Vec<CampaignSummary> = campaigns
+    let mut summaries: Vec<(DateTime<Utc>, CampaignSummary)> = campaigns
         .values()
-        .map(|c| CampaignSummary {
-            id: c.id,
-            targets_spec: c.targets_spec.clone(),
-            status: c.status.to_string(),
+        .map(|c| {
+            (
+                c.created_at,
+                CampaignSummary {
+                    id: c.id,
+                    targets_spec: c.targets_spec.clone(),
+                    status: c.status.to_string(),
+                },
+            )
         })
         .collect();
-    summaries.sort_by_key(|c| c.id);
+    // Newest first.
+    summaries.sort_by(|a, b| b.0.cmp(&a.0));
     let tpl = IndexTemplate {
-        campaigns: summaries,
+        campaigns: summaries.into_iter().map(|(_, s)| s).collect(),
     };
     Html(tpl.render().unwrap())
 }
@@ -171,7 +396,7 @@ async fn create_campaign(
         scope_spec: form.scope.clone(),
         created_at: Utc::now(),
         status: CampaignStatus::Running,
-        target_results: Vec::new(),
+        targets: Vec::new(),
         graph: AttackGraph::default(),
         sender: sender.clone(),
     };
@@ -199,21 +424,33 @@ async fn create_campaign(
         )
         .await;
 
-        let mut campaigns = app_state.campaigns.write().unwrap();
-        if let Some(record) = campaigns.get_mut(&id) {
-            match result {
-                Ok(target_results) => {
-                    let states: Vec<_> = target_results.iter().map(|r| r.state.clone()).collect();
-                    record.graph = build_attack_graph(&states);
-                    record.target_results = target_results;
-                    record.status = CampaignStatus::Completed;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, campaign = %id, "campaign failed");
-                    record.status = CampaignStatus::Failed;
+        {
+            let mut campaigns = app_state.campaigns.write().unwrap();
+            if let Some(record) = campaigns.get_mut(&id) {
+                match result {
+                    Ok(target_results) => {
+                        let states: Vec<_> =
+                            target_results.iter().map(|r| r.state.clone()).collect();
+                        record.graph = build_attack_graph(&states);
+                        record.targets = target_results
+                            .into_iter()
+                            .map(|r| TargetOutcome {
+                                target: r.state.target.clone(),
+                                error: r.error,
+                                findings: r.state.findings,
+                            })
+                            .collect();
+                        record.status = CampaignStatus::Completed;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, campaign = %id, "campaign failed");
+                        record.status = CampaignStatus::Failed;
+                    }
                 }
             }
         }
+        // Persist terminal state so it survives a dashboard restart.
+        app_state.persist();
     });
 
     Redirect::to(&format!("/campaigns/{id}"))
@@ -229,10 +466,10 @@ async fn campaign_detail(
     };
 
     let findings: Vec<FindingRow> = record
-        .target_results
+        .targets
         .iter()
-        .flat_map(|r| {
-            r.state.findings.iter().map(|f| FindingRow {
+        .flat_map(|t| {
+            t.findings.iter().map(|f| FindingRow {
                 target: f.target.clone(),
                 severity: severity_label(f.severity).to_string(),
                 severity_class: severity_css_class(f.severity),
@@ -242,17 +479,17 @@ async fn campaign_detail(
         .collect();
 
     let targets: Vec<TargetStatusRow> = record
-        .target_results
+        .targets
         .iter()
-        .map(|r| match &r.error {
+        .map(|t| match &t.error {
             Some(reason) => TargetStatusRow {
-                target: r.state.target.clone(),
+                target: t.target.clone(),
                 status: format!("failed: {reason}"),
                 status_class: "status-failed",
             },
             None => TargetStatusRow {
-                target: r.state.target.clone(),
-                status: format!("ok ({} finding(s))", r.state.findings.len()),
+                target: t.target.clone(),
+                status: format!("ok ({} finding(s))", t.findings.len()),
                 status_class: "status-ok",
             },
         })
@@ -293,6 +530,7 @@ struct FindingDetailRow {
     severity: String,
     severity_class: &'static str,
     category: String,
+    cvss: String,
     evidence: String,
     reproduction: Vec<String>,
 }
@@ -306,25 +544,16 @@ async fn campaign_report(
         return (StatusCode::NOT_FOUND, "campaign not found").into_response();
     };
 
-    let all_findings: Vec<_> = record
-        .target_results
-        .iter()
-        .flat_map(|r| r.state.findings.iter())
-        .collect();
+    let all_findings = record.all_findings();
 
-    let severity_summary = severity_counts(
-        &all_findings
-            .iter()
-            .map(|f| (*f).clone())
-            .collect::<Vec<_>>(),
-    )
-    .into_iter()
-    .map(|(sev, count)| SeverityCountRow {
-        label: severity_label(sev),
-        class: severity_css_class(sev),
-        count,
-    })
-    .collect();
+    let severity_summary = severity_counts(&all_findings)
+        .into_iter()
+        .map(|(sev, count)| SeverityCountRow {
+            label: severity_label(sev),
+            class: severity_css_class(sev),
+            count,
+        })
+        .collect();
 
     let findings: Vec<FindingDetailRow> = all_findings
         .iter()
@@ -334,6 +563,7 @@ async fn campaign_report(
             severity: severity_label(f.severity).to_string(),
             severity_class: severity_css_class(f.severity),
             category: format!("{:?}", f.category),
+            cvss: format!("{:.1}", f.cvss_score()),
             evidence: f.evidence.clone(),
             reproduction: f.reproduction.clone(),
         })
@@ -349,6 +579,78 @@ async fn campaign_report(
         findings,
     };
     Html(tpl.render().unwrap()).into_response()
+}
+
+/// Downloads all findings for a campaign as CSV.
+async fn campaign_export_csv(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let campaigns = state.campaigns.read().unwrap();
+    let Some(record) = campaigns.get(&id) else {
+        return (StatusCode::NOT_FOUND, "campaign not found").into_response();
+    };
+    let csv = findings_to_csv(&record.all_findings());
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"gandiva-{id}.csv\""),
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
+fn markdown_download(id: Uuid, name: &str, body: String) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/markdown; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"gandiva-{id}-{name}.md\""),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Downloads the business-language executive report as Markdown.
+async fn campaign_export_executive(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let campaigns = state.campaigns.read().unwrap();
+    let Some(record) = campaigns.get(&id) else {
+        return (StatusCode::NOT_FOUND, "campaign not found").into_response();
+    };
+    markdown_download(
+        id,
+        "executive",
+        render_executive_markdown(&record.all_findings()),
+    )
+}
+
+/// Downloads the full technical report (with attack graph) as Markdown.
+async fn campaign_export_technical(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let campaigns = state.campaigns.read().unwrap();
+    let Some(record) = campaigns.get(&id) else {
+        return (StatusCode::NOT_FOUND, "campaign not found").into_response();
+    };
+    markdown_download(
+        id,
+        "technical",
+        render_markdown(&record.all_findings(), Some(&record.graph)),
+    )
 }
 
 async fn campaign_graph(
@@ -390,55 +692,20 @@ mod tests {
     use super::*;
     use tower::ServiceExt;
 
-    #[tokio::test]
-    async fn index_returns_ok() {
-        let app = build_router(default_state());
-        let response = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+    /// Test state with an isolated store path and no auth, so tests never
+    /// touch the real `./reports/web/campaigns.json`.
+    fn test_state() -> Arc<AppState> {
+        let unique = Uuid::new_v4();
+        Arc::new(AppState {
+            campaigns: RwLock::new(HashMap::new()),
+            model: Arc::new(StubModelBackend::with_responses(vec!["run"])),
+            reports_root: std::env::temp_dir().join(format!("gandiva-web-{unique}")),
+            store_path: std::env::temp_dir().join(format!("gandiva-web-{unique}/campaigns.json")),
+            auth: None,
+        })
     }
 
-    #[tokio::test]
-    async fn unknown_campaign_returns_404() {
-        let app = build_router(default_state());
-        let response = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri(format!("/campaigns/{}", Uuid::new_v4()))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn unknown_campaign_report_returns_404() {
-        let app = build_router(default_state());
-        let response = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri(format!("/campaigns/{}/report", Uuid::new_v4()))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn known_campaign_report_returns_ok() {
-        let state = default_state();
-        let id = Uuid::new_v4();
+    fn insert_completed(state: &Arc<AppState>, id: Uuid) {
         let (sender, _rx) = broadcast::channel(16);
         state.campaigns.write().unwrap().insert(
             id,
@@ -448,17 +715,100 @@ mod tests {
                 scope_spec: "127.0.0.1".to_string(),
                 created_at: Utc::now(),
                 status: CampaignStatus::Completed,
-                target_results: Vec::new(),
+                targets: Vec::new(),
                 graph: AttackGraph::default(),
                 sender,
             },
         );
+    }
 
-        let app = build_router(state);
-        let response = app
+    async fn get(state: Arc<AppState>, uri: &str) -> Response {
+        build_router(state)
             .oneshot(
                 axum::http::Request::builder()
-                    .uri(format!("/campaigns/{id}/report"))
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn index_returns_ok() {
+        assert_eq!(get(test_state(), "/").await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn unknown_campaign_returns_404() {
+        let uri = format!("/campaigns/{}", Uuid::new_v4());
+        assert_eq!(
+            get(test_state(), &uri).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_campaign_report_returns_404() {
+        let uri = format!("/campaigns/{}/report", Uuid::new_v4());
+        assert_eq!(
+            get(test_state(), &uri).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn known_campaign_report_returns_ok() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_completed(&state, id);
+        let uri = format!("/campaigns/{id}/report");
+        assert_eq!(get(state, &uri).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn csv_export_returns_csv_header() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_completed(&state, id);
+        let response = get(state, &format!("/campaigns/{id}/export.csv")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/csv; charset=utf-8"
+        );
+    }
+
+    #[tokio::test]
+    async fn executive_and_technical_exports_return_markdown() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_completed(&state, id);
+        for name in ["executive.md", "report.md"] {
+            let response = get(state.clone(), &format!("/campaigns/{id}/{name}")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/markdown; charset=utf-8"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_required_when_configured() {
+        let mut built = test_state();
+        // Rebuild with auth enabled.
+        Arc::get_mut(&mut built).unwrap().auth = Some(BasicAuth::new("operator", "s3cret"));
+        let response = get(built.clone(), "/").await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct credentials pass.
+        let header_value = format!("Basic {}", base64_encode("operator:s3cret"));
+        let response = build_router(built)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .header(header::AUTHORIZATION, header_value)
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -468,10 +818,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persistence_round_trips_through_disk() {
+        let state = test_state();
+        let id = Uuid::new_v4();
+        insert_completed(&state, id);
+        state.persist();
+
+        let reloaded = load_campaigns(&state.store_path);
+        assert!(reloaded.contains_key(&id));
+        assert_eq!(reloaded[&id].status, CampaignStatus::Completed);
+        std::fs::remove_dir_all(state.reports_root.clone()).ok();
+    }
+
+    #[tokio::test]
+    async fn base64_encode_matches_known_vectors() {
+        assert_eq!(base64_encode("operator:s3cret"), "b3BlcmF0b3I6czNjcmV0");
+        assert_eq!(base64_encode("a"), "YQ==");
+        assert_eq!(base64_encode("ab"), "YWI=");
+        assert_eq!(base64_encode("abc"), "YWJj");
+    }
+
+    #[tokio::test]
     async fn create_campaign_redirects_to_detail_page() {
-        let app = build_router(default_state());
         let body = "targets=127.0.0.1:1&scope=127.0.0.1&max_concurrency=1";
-        let response = app
+        let response = build_router(test_state())
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")

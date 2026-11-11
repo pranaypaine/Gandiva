@@ -39,6 +39,32 @@ pub struct Finding {
     pub evidence: String,
     pub reproduction: Vec<String>,
     pub discovered_at: DateTime<Utc>,
+    /// CVSS 3.1 base score (0.0–10.0). Defaults to a severity-derived
+    /// baseline so older findings.json files (written before this field
+    /// existed) still deserialize and still render a score.
+    #[serde(default)]
+    pub cvss: Option<f32>,
+    /// Associated CVE identifiers, when a check maps to known CVEs.
+    #[serde(default)]
+    pub cve: Vec<String>,
+    /// Remediation guidance for the technical report.
+    #[serde(default)]
+    pub remediation: Option<String>,
+}
+
+impl Severity {
+    /// A representative CVSS 3.1 base score for a severity band, used when a
+    /// finding has no explicit score. Mirrors the standard qualitative
+    /// severity rating scale.
+    pub fn cvss_baseline(self) -> f32 {
+        match self {
+            Severity::Info => 0.0,
+            Severity::Low => 3.1,
+            Severity::Medium => 5.4,
+            Severity::High => 7.5,
+            Severity::Critical => 9.3,
+        }
+    }
 }
 
 impl Finding {
@@ -59,6 +85,33 @@ impl Finding {
             evidence: evidence.into(),
             reproduction,
             discovered_at: Utc::now(),
+            cvss: None,
+            cve: Vec::new(),
+            remediation: None,
         }
+    }
+
+    /// Sets an explicit CVSS base score (builder style).
+    pub fn with_cvss(mut self, score: f32) -> Self {
+        self.cvss = Some(score);
+        self
+    }
+
+    /// Attaches CVE identifiers (builder style).
+    pub fn with_cve(mut self, cve: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.cve = cve.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Attaches remediation guidance (builder style).
+    pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
+        self.remediation = Some(remediation.into());
+        self
+    }
+
+    /// The finding's CVSS score, falling back to the severity baseline when
+    /// no explicit score was set.
+    pub fn cvss_score(&self) -> f32 {
+        self.cvss.unwrap_or_else(|| self.severity.cvss_baseline())
     }
 }

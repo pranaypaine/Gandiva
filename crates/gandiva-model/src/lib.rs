@@ -3,6 +3,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub mod claude;
+pub use claude::{ClaudeConfig, ClaudeModelBackend};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,

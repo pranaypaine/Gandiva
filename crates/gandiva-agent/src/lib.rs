@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod agents;
 pub mod campaign;
+pub mod detectors;
 pub mod guard;
 pub mod http;
 pub mod orchestrator;

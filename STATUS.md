@@ -11,19 +11,19 @@ Legend: ✅ implemented &nbsp; 🟡 partial / thin version exists &nbsp; ❌ not
 | Area | Status |
 |---|---|
 | Recon (port scan + HTTP fingerprint) | ✅ implemented (thin) |
-| Vulnerability scanning | 🟡 3 real checks only, not full OWASP Top 10 |
+| Vulnerability scanning | 🟡 ~10 real checks, still short of full OWASP Top 10 |
 | Exploitation / PoC confirmation | 🟡 1 real PoC (reflected XSS replay) |
 | Attack-path graph | ✅ implemented (evidence-based, no fabricated edges) |
-| Reporting (Markdown + in-UI) | ✅ implemented |
+| Reporting (Markdown + in-UI) | ✅ implemented — Executive + Technical tiers, CVSS/CVE/remediation, CSV export |
 | Multi-target / CIDR scanning | ✅ implemented (IPv4 only) |
-| Web dashboard | ✅ implemented (single-user, no auth) |
-| Model-driven decisioning | 🟡 trait exists, backend is a deterministic stub — no real LLM yet |
+| Web dashboard | ✅ implemented — durable campaign history, optional HTTP Basic auth |
+| Model-driven decisioning | ✅ real Claude backend (`claude-opus-5-5`) wired in, with deterministic stub fallback |
 | Cloud asset scanning (AWS/GCP/Azure) | ❌ not started |
 | Active Directory / Kubernetes modules | ❌ not started |
 | Autonomous remediation | ❌ not started |
 | Compliance-mapped reporting | ❌ not started |
 | Continuous/scheduled scanning | ❌ not started |
-| Authentication / multi-user | ❌ not started |
+| Authentication / multi-user | 🟡 optional single-credential HTTP Basic auth; no multi-user/roles |
 
 ---
 
@@ -33,7 +33,7 @@ Legend: ✅ implemented &nbsp; 🟡 partial / thin version exists &nbsp; ❌ not
 - **Custom Rust agent loop** — no external agent SDK/framework; `Agent` trait + sequential `Orchestrator` (`crates/gandiva-agent/src/orchestrator.rs`).
 - **Four working agents**, run in order against every target:
   - `ReconAgent` — real TCP connect scan over a small fixed port list, plus an HTTP header/banner fingerprint.
-  - `VulnScanAgent` — three real checks: missing security headers, a reflected-input probe, default-credentials login attempt. Consults a `ModelBackend` to decide whether to run each check (currently always says "run").
+  - `VulnScanAgent` — ~10 real checks driven by pure, unit-tested detectors (`crates/gandiva-agent/src/detectors.rs`): missing security headers, insecure cookie flags, version-banner disclosure, exposed secrets (AWS/Google/Slack keys, JWTs, PEM blocks), directory listing, CORS misconfiguration, open redirect, sensitive-path exposure, a reflected-input probe, and a default-credentials login attempt. Each finding carries remediation guidance. Consults a `ModelBackend` to decide whether to run each check.
   - `ExploitAgent` — replays one real PoC (a `<script>` payload) to upgrade an "(unconfirmed)" reflected-input finding to "Confirmed ... (exploitable)" — only if it actually reproduces live.
   - `ReportAgent` — persists findings to a JSON store and renders a per-target Markdown report (with its own mini attack-path section).
 - **Hard scope enforcement** — every network action in every agent calls `enforce_scope` first (`crates/gandiva-agent/src/guard.rs`). Violations are blocked, logged, and surfaced as a per-target failure reason — never silently treated as "no findings."
@@ -81,10 +81,10 @@ Legend: ✅ implemented &nbsp; 🟡 partial / thin version exists &nbsp; ❌ not
 |---|---|---|
 | Vulnerability coverage | 3 checks: missing security headers, reflected-input probe, default creds | Full OWASP Top 10 + API Top 10 (SQLi, NoSQLi, SSTI, XXE, IDOR, BOLA, SSRF incl. cloud metadata, JWT attacks, CORS misconfig, secrets-in-response, dependency confusion, exposed CI/CD, etc.) |
 | Exploitation | 1 real PoC (reflected XSS confirmation) | Adaptive exploit chaining across vuln classes, privilege escalation, lateral movement |
-| Model-driven decisioning | `ModelBackend` trait exists; only implementation is a deterministic stub that always says "run" | Real LLM-driven adaptive tactics deciding *what* to probe next based on findings |
+| Model-driven decisioning | Real `ClaudeModelBackend` (Anthropic Messages API, `claude-opus-5-5` by default, `GANDIVA_MODEL`-configurable) consulted per check; falls back to the deterministic stub when `ANTHROPIC_API_KEY` is unset. Decisions are per-check run/skip gates, not yet full adaptive planning | Real LLM-driven adaptive tactics deciding *what* to probe next, exploit chaining, and planning |
 | Attack path | Within-target chains only (recon→finding→confirmed) | Cross-asset blast-radius mapping, privilege-escalation/lateral-movement chains |
 | Target types | Hosts/URLs + IPv4 CIDR (web/API surface only) | Web apps, APIs, cloud infra (AWS/GCP/Azure), internal networks, containers, Active Directory |
-| Reporting | One report tier (Markdown + matching HTML view) | Two tiers — separate "Executive" (business language) vs. "Technical" (CVSS/CVE, full PoC) reports |
+| Reporting | Two tiers implemented — Executive (business language, risk rating) and Technical (CVSS, CVE, remediation, full PoC), plus CSV export and in-UI download links | Compliance-control-mapped report variants (PCI/SOC2/ISO/HIPAA); PDF export |
 | Recon | Fixed small port list (21,22,80,443,3000,8080,8443), no subdomain enumeration | Full subdomain enumeration, service/version fingerprinting, cloud asset discovery (S3 buckets etc.) |
 
 ---
@@ -109,16 +109,16 @@ Tracking against Product.md's roadmap and the UI backlog handed over alongside t
 - Cancel/stop a running campaign from the UI
 - Finding triage workflow (acknowledge / false-positive / fixed), persisted
 - Scan-history diffing — compare findings between two campaigns against the same target
-- CSV/PDF export of reports
+- PDF export of reports (CSV export ✅ done; Executive/Technical Markdown download ✅ done)
 - Saved scope/target presets, recurring/scheduled campaigns
 - Partial DOM updates instead of full-page reload on campaign completion
-- Authentication / multi-user access to the dashboard
-- CVE/CVSS display and linking for findings
+- Multi-user access / roles to the dashboard (single-credential HTTP Basic auth ✅ done)
+- CVE/CVSS linking for findings (CVSS display ✅ done; CVE reference linking pending)
 - Light theme toggle
 - Mobile-responsive navigation
 
 **Infrastructure / operational**
-- Durable campaign storage (dashboard currently keeps campaigns in memory only — restarting `gandiva serve` loses campaign history, though on-disk `findings.json`/`report.md` survive)
+- Durable campaign storage ✅ done — terminal campaigns persist to `./reports/web/campaigns.json` and reload on restart (in-flight campaigns are still not resumable)
 - Rate-limiting / backoff tuning beyond the fixed connect/request timeouts
 - Any deployment mode beyond "run the binary locally" (no SaaS, hybrid, or packaged self-hosted deployment yet)
 
