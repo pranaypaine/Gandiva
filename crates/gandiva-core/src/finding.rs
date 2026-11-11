@@ -12,6 +12,18 @@ pub enum Severity {
     Critical,
 }
 
+/// Triage state for a finding, set by an operator from the dashboard and
+/// persisted. Defaults to `New` so older findings.json files still load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Triage {
+    #[default]
+    New,
+    Acknowledged,
+    FalsePositive,
+    Fixed,
+}
+
 /// OWASP-style finding categories, matching the vulnerability coverage table
 /// in Product.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +62,9 @@ pub struct Finding {
     /// Remediation guidance for the technical report.
     #[serde(default)]
     pub remediation: Option<String>,
+    /// Operator triage state (acknowledged / false-positive / fixed).
+    #[serde(default)]
+    pub triage: Triage,
 }
 
 impl Severity {
@@ -88,6 +103,7 @@ impl Finding {
             cvss: None,
             cve: Vec::new(),
             remediation: None,
+            triage: Triage::default(),
         }
     }
 

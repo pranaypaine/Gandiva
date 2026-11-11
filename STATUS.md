@@ -16,7 +16,7 @@ Legend: ✅ implemented &nbsp; 🟡 partial / thin version exists &nbsp; ❌ not
 | Attack-path graph | ✅ implemented (evidence-based, no fabricated edges) |
 | Reporting (Markdown + in-UI) | ✅ implemented — Executive + Technical tiers, CVSS/CVE/remediation, CSV export |
 | Multi-target / CIDR scanning | ✅ implemented (IPv4 only) |
-| Web dashboard | ✅ implemented — durable campaign history, optional HTTP Basic auth |
+| Web dashboard | ✅ React SPA (Vite/TS) over a JSON API — live scan UX, finding triage, severity charts, light/dark theme; durable history; optional HTTP Basic auth |
 | Model-driven decisioning | ✅ real Claude backend (`claude-opus-5-5`) wired in, with deterministic stub fallback |
 | Cloud asset scanning (AWS/GCP/Azure) | ❌ not started |
 | Active Directory / Kubernetes modules | ❌ not started |
@@ -57,12 +57,15 @@ Legend: ✅ implemented &nbsp; 🟡 partial / thin version exists &nbsp; ❌ not
 - `gandiva report generate` — re-render Markdown from a saved findings store.
 - `gandiva serve --addr ...` — launch the web dashboard.
 
-### Web dashboard (`gandiva-web`, axum + askama)
-- Home page: new-engagement form + campaign list with status badges.
-- Campaign detail page: per-target status table, findings table, attack-graph viewer (`vis-network`), and a **live-updating log panel over Server-Sent Events** while a campaign runs.
-- Dedicated report page (`/campaigns/:id/report`): executive summary, attack graph, full finding detail — viewable mid-run, not just on completion.
-- Dark, security-console visual theme (`crates/gandiva-web/static/style.css`) — no JS build step, one CDN dependency (`vis-network`).
-- Binds to `127.0.0.1` by default; no authentication (single-operator tool, not multi-user — see Pending).
+### Web dashboard — React SPA (`frontend/`) over a JSON API (`gandiva-web`)
+- **React + Vite + TypeScript SPA** (`frontend/`) served by the same `gandiva serve` binary from `frontend/dist`. Hash-routed, so it never collides with server routes.
+- **JSON API** (`/api/campaigns`, `/api/campaigns/:id`, `POST /api/campaigns/:id/findings/:fid/triage`) backs the SPA; the SPA also consumes the existing SSE (`/events`), graph, and export endpoints.
+- **Live scan UX**: findings, stat tiles, severity chart, and a decoded event log all update over Server-Sent Events while a scan runs — no page reloads.
+- **Finding triage**: per-finding New / Acknowledged / False-positive / Fixed, persisted to disk via the triage endpoint and the campaign store.
+- **Dashboards & charts**: dependency-free SVG severity donut + stat tiles (total / open / critical+high / targets).
+- **Polish**: persisted light/dark theme toggle, security-console styling, responsive grid.
+- Legacy server-rendered dashboard (axum + askama) still available under `/legacy` as a no-JS fallback.
+- Binds to `127.0.0.1` by default; optional single-credential HTTP Basic auth (`GANDIVA_DASHBOARD_PASSWORD`).
 
 ### Local demo / dev environment
 - `docker/docker-compose.yml` — OWASP Juice Shop bound to `127.0.0.1:3000` only, for safe zero-authorization-needed testing.
@@ -107,15 +110,16 @@ Tracking against Product.md's roadmap and the UI backlog handed over alongside t
 
 **Web dashboard backlog** (written up when the dashboard was redesigned, none implemented yet)
 - Cancel/stop a running campaign from the UI
-- Finding triage workflow (acknowledge / false-positive / fixed), persisted
+- Finding triage workflow (acknowledge / false-positive / fixed), persisted ✅ **done** (SPA + `/api/.../triage`)
 - Scan-history diffing — compare findings between two campaigns against the same target
 - PDF export of reports (CSV export ✅ done; Executive/Technical Markdown download ✅ done)
 - Saved scope/target presets, recurring/scheduled campaigns
-- Partial DOM updates instead of full-page reload on campaign completion
+- Partial DOM updates instead of full-page reload ✅ **done** (React SPA updates findings/log/charts live over SSE; no reloads)
 - Multi-user access / roles to the dashboard (single-credential HTTP Basic auth ✅ done)
 - CVE/CVSS linking for findings (CVSS display ✅ done; CVE reference linking pending)
-- Light theme toggle
-- Mobile-responsive navigation
+- Light theme toggle ✅ **done** (persisted light/dark toggle)
+- Severity charts / dashboards ✅ **done** (SVG severity donut + stat tiles)
+- Mobile-responsive navigation — partial (responsive grid; nav not yet collapsed)
 
 **Infrastructure / operational**
 - Durable campaign storage ✅ done — terminal campaigns persist to `./reports/web/campaigns.json` and reload on restart (in-flight campaigns are still not resumable)

@@ -8,7 +8,7 @@ pub mod store;
 pub mod targets;
 
 pub use event::{EngagementEvent, EventKind};
-pub use finding::{Category, Finding, Severity};
+pub use finding::{Category, Finding, Severity, Triage};
 pub use graph::{build_attack_graph, AttackGraph, GraphEdge, GraphNode, NodeKind};
 pub use report::{
     findings_to_csv, overall_risk_rating, render_executive_markdown, render_markdown,

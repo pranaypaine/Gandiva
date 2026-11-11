@@ -18,12 +18,13 @@ use gandiva_agent::{run_campaign, CampaignConfig};
 use gandiva_core::{
     build_attack_graph, findings_to_csv, render_executive_markdown, render_markdown,
     severity_counts, severity_css_class, severity_label, AttackGraph, EngagementEvent, Finding,
-    Scope,
+    Scope, Triage,
 };
 use gandiva_model::{ClaudeModelBackend, ModelBackend, StubModelBackend};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
+use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +159,9 @@ struct AppState {
     reports_root: PathBuf,
     store_path: PathBuf,
     auth: Option<BasicAuth>,
+    /// Directory holding the built SPA (`index.html` + `assets/`). Served at
+    /// `/` with a fallback to `index.html` for client-side routes.
+    frontend_dir: PathBuf,
 }
 
 impl AppState {
@@ -242,12 +246,16 @@ fn default_state() -> Arc<AppState> {
         Some(backend) => Arc::new(backend),
         None => Arc::new(StubModelBackend::with_responses(vec!["run"])),
     };
+    let frontend_dir = std::env::var("GANDIVA_FRONTEND_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./frontend/dist"));
     Arc::new(AppState {
         campaigns: RwLock::new(load_campaigns(&store_path)),
         model,
         reports_root: PathBuf::from("./reports/web"),
         store_path,
         auth: BasicAuth::from_env(),
+        frontend_dir,
     })
 }
 
@@ -270,20 +278,37 @@ fn load_campaigns(path: &PathBuf) -> HashMap<Uuid, CampaignRecord> {
 }
 
 fn build_router(state: Arc<AppState>) -> Router {
+    // The built SPA; unknown paths fall back to index.html for client routing.
+    let index_html = state.frontend_dir.join("index.html");
+    let spa = ServeDir::new(&state.frontend_dir).not_found_service(ServeFile::new(index_html));
+
     Router::new()
-        .route("/", get(index))
-        .route("/static/style.css", get(style_css))
-        .route("/campaigns", post(create_campaign))
-        .route("/campaigns/:id", get(campaign_detail))
-        .route("/campaigns/:id/report", get(campaign_report))
+        // JSON API consumed by the React SPA.
+        .route(
+            "/api/campaigns",
+            get(api_list_campaigns).post(api_create_campaign),
+        )
+        .route("/api/campaigns/:id", get(api_campaign_detail))
+        .route(
+            "/api/campaigns/:id/findings/:finding_id/triage",
+            post(api_triage_finding),
+        )
+        // Shared endpoints the SPA uses directly.
+        .route("/campaigns/:id/events", get(campaign_events))
+        .route("/campaigns/:id/graph.json", get(campaign_graph))
         .route("/campaigns/:id/export.csv", get(campaign_export_csv))
         .route(
             "/campaigns/:id/executive.md",
             get(campaign_export_executive),
         )
         .route("/campaigns/:id/report.md", get(campaign_export_technical))
-        .route("/campaigns/:id/events", get(campaign_events))
-        .route("/campaigns/:id/graph.json", get(campaign_graph))
+        // Legacy server-rendered dashboard (kept for no-JS fallback).
+        .route("/legacy", get(index))
+        .route("/legacy/campaigns", post(create_campaign))
+        .route("/legacy/campaigns/:id", get(campaign_detail))
+        .route("/legacy/campaigns/:id/report", get(campaign_report))
+        .route("/static/style.css", get(style_css))
+        .fallback_service(spa)
         .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
         .with_state(state)
 }
@@ -383,17 +408,22 @@ struct NewCampaignForm {
     max_concurrency: Option<usize>,
 }
 
-async fn create_campaign(
-    State(state): State<Arc<AppState>>,
-    Form(form): Form<NewCampaignForm>,
-) -> impl IntoResponse {
+/// Registers a new campaign and spawns its pipeline, returning the id. Shared
+/// by the HTML form handler and the JSON API so both create campaigns
+/// identically.
+fn spawn_campaign(
+    state: &Arc<AppState>,
+    targets_spec: String,
+    scope_spec: String,
+    max_concurrency: usize,
+) -> Uuid {
     let id = Uuid::new_v4();
     let (sender, _receiver) = broadcast::channel(256);
 
     let record = CampaignRecord {
         id,
-        targets_spec: form.targets.clone(),
-        scope_spec: form.scope.clone(),
+        targets_spec: targets_spec.clone(),
+        scope_spec: scope_spec.clone(),
         created_at: Utc::now(),
         status: CampaignStatus::Running,
         targets: Vec::new(),
@@ -405,9 +435,8 @@ async fn create_campaign(
     let model = state.model.clone();
     let reports_root = state.reports_root.join(id.to_string());
     let app_state = state.clone();
-    let targets_spec = form.targets.clone();
-    let scope = Scope::parse(&form.scope);
-    let max_concurrency = form.max_concurrency.unwrap_or(5).max(1);
+    let scope = Scope::parse(&scope_spec);
+    let max_concurrency = max_concurrency.max(1);
 
     tokio::spawn(async move {
         let config = CampaignConfig {
@@ -453,6 +482,19 @@ async fn create_campaign(
         app_state.persist();
     });
 
+    id
+}
+
+async fn create_campaign(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<NewCampaignForm>,
+) -> impl IntoResponse {
+    let id = spawn_campaign(
+        &state,
+        form.targets,
+        form.scope,
+        form.max_concurrency.unwrap_or(5),
+    );
     Redirect::to(&format!("/campaigns/{id}"))
 }
 
@@ -687,6 +729,209 @@ async fn campaign_events(
     Sse::new(stream).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// JSON API (consumed by the React SPA)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ApiCampaignSummary {
+    id: Uuid,
+    targets_spec: String,
+    scope_spec: String,
+    status: String,
+    created_at: String,
+    finding_count: usize,
+    /// Findings not yet triaged away (anything but fixed/false-positive).
+    open_count: usize,
+}
+
+#[derive(Serialize)]
+struct ApiFinding {
+    id: Uuid,
+    target: String,
+    category: String,
+    severity: String,
+    cvss: f32,
+    title: String,
+    evidence: String,
+    reproduction: Vec<String>,
+    cve: Vec<String>,
+    remediation: Option<String>,
+    triage: Triage,
+}
+
+impl From<&Finding> for ApiFinding {
+    fn from(f: &Finding) -> Self {
+        ApiFinding {
+            id: f.id,
+            target: f.target.clone(),
+            category: format!("{:?}", f.category),
+            severity: severity_label(f.severity).to_string(),
+            cvss: f.cvss_score(),
+            title: f.title.clone(),
+            evidence: f.evidence.clone(),
+            reproduction: f.reproduction.clone(),
+            cve: f.cve.clone(),
+            remediation: f.remediation.clone(),
+            triage: f.triage,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ApiSeverityCount {
+    severity: String,
+    count: usize,
+}
+
+#[derive(Serialize)]
+struct ApiTargetStatus {
+    target: String,
+    error: Option<String>,
+    finding_count: usize,
+}
+
+#[derive(Serialize)]
+struct ApiCampaignDetail {
+    id: Uuid,
+    targets_spec: String,
+    scope_spec: String,
+    status: String,
+    created_at: String,
+    targets: Vec<ApiTargetStatus>,
+    findings: Vec<ApiFinding>,
+    severity_counts: Vec<ApiSeverityCount>,
+}
+
+fn is_open(triage: Triage) -> bool {
+    !matches!(triage, Triage::Fixed | Triage::FalsePositive)
+}
+
+async fn api_list_campaigns(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let campaigns = state.campaigns.read().unwrap();
+    let mut list: Vec<(DateTime<Utc>, ApiCampaignSummary)> = campaigns
+        .values()
+        .map(|c| {
+            let findings = c.all_findings();
+            let open = findings.iter().filter(|f| is_open(f.triage)).count();
+            (
+                c.created_at,
+                ApiCampaignSummary {
+                    id: c.id,
+                    targets_spec: c.targets_spec.clone(),
+                    scope_spec: c.scope_spec.clone(),
+                    status: c.status.to_string(),
+                    created_at: c.created_at.to_rfc3339(),
+                    finding_count: findings.len(),
+                    open_count: open,
+                },
+            )
+        })
+        .collect();
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    Json(list.into_iter().map(|(_, s)| s).collect::<Vec<_>>())
+}
+
+#[derive(Deserialize)]
+struct ApiNewCampaign {
+    targets: String,
+    scope: String,
+    max_concurrency: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ApiCreated {
+    id: Uuid,
+}
+
+async fn api_create_campaign(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ApiNewCampaign>,
+) -> impl IntoResponse {
+    if body.targets.trim().is_empty() || body.scope.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "targets and scope are required").into_response();
+    }
+    let id = spawn_campaign(
+        &state,
+        body.targets,
+        body.scope,
+        body.max_concurrency.unwrap_or(5),
+    );
+    (StatusCode::CREATED, Json(ApiCreated { id })).into_response()
+}
+
+async fn api_campaign_detail(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let campaigns = state.campaigns.read().unwrap();
+    let Some(record) = campaigns.get(&id) else {
+        return (StatusCode::NOT_FOUND, "campaign not found").into_response();
+    };
+    let all = record.all_findings();
+    let severity_counts = severity_counts(&all)
+        .into_iter()
+        .map(|(sev, count)| ApiSeverityCount {
+            severity: severity_label(sev).to_string(),
+            count,
+        })
+        .collect();
+    let targets = record
+        .targets
+        .iter()
+        .map(|t| ApiTargetStatus {
+            target: t.target.clone(),
+            error: t.error.clone(),
+            finding_count: t.findings.len(),
+        })
+        .collect();
+    let detail = ApiCampaignDetail {
+        id: record.id,
+        targets_spec: record.targets_spec.clone(),
+        scope_spec: record.scope_spec.clone(),
+        status: record.status.to_string(),
+        created_at: record.created_at.to_rfc3339(),
+        targets,
+        findings: all.iter().map(ApiFinding::from).collect(),
+        severity_counts,
+    };
+    Json(detail).into_response()
+}
+
+#[derive(Deserialize)]
+struct ApiTriageBody {
+    triage: Triage,
+}
+
+async fn api_triage_finding(
+    State(state): State<Arc<AppState>>,
+    Path((id, finding_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ApiTriageBody>,
+) -> impl IntoResponse {
+    let updated = {
+        let mut campaigns = state.campaigns.write().unwrap();
+        let Some(record) = campaigns.get_mut(&id) else {
+            return (StatusCode::NOT_FOUND, "campaign not found").into_response();
+        };
+        let mut found = false;
+        for target in record.targets.iter_mut() {
+            for finding in target.findings.iter_mut() {
+                if finding.id == finding_id {
+                    finding.triage = body.triage;
+                    found = true;
+                }
+            }
+        }
+        found
+    };
+    if !updated {
+        return (StatusCode::NOT_FOUND, "finding not found").into_response();
+    }
+    // Persist the triage change so it survives a restart.
+    state.persist();
+    StatusCode::NO_CONTENT.into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +947,7 @@ mod tests {
             reports_root: std::env::temp_dir().join(format!("gandiva-web-{unique}")),
             store_path: std::env::temp_dir().join(format!("gandiva-web-{unique}/campaigns.json")),
             auth: None,
+            frontend_dir: std::env::temp_dir().join(format!("gandiva-web-{unique}/dist")),
         })
     }
 
@@ -735,13 +981,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_returns_ok() {
-        assert_eq!(get(test_state(), "/").await.status(), StatusCode::OK);
+    async fn api_list_returns_ok() {
+        assert_eq!(
+            get(test_state(), "/api/campaigns").await.status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
-    async fn unknown_campaign_returns_404() {
-        let uri = format!("/campaigns/{}", Uuid::new_v4());
+    async fn api_unknown_campaign_returns_404() {
+        let uri = format!("/api/campaigns/{}", Uuid::new_v4());
         assert_eq!(
             get(test_state(), &uri).await.status(),
             StatusCode::NOT_FOUND
@@ -749,8 +998,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_campaign_report_returns_404() {
-        let uri = format!("/campaigns/{}/report", Uuid::new_v4());
+    async fn legacy_unknown_campaign_report_returns_404() {
+        let uri = format!("/legacy/campaigns/{}/report", Uuid::new_v4());
         assert_eq!(
             get(test_state(), &uri).await.status(),
             StatusCode::NOT_FOUND
@@ -758,12 +1007,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn known_campaign_report_returns_ok() {
+    async fn api_known_campaign_detail_returns_ok() {
         let state = test_state();
         let id = Uuid::new_v4();
         insert_completed(&state, id);
-        let uri = format!("/campaigns/{id}/report");
+        let uri = format!("/api/campaigns/{id}");
         assert_eq!(get(state, &uri).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn triage_updates_finding_and_persists() {
+        use gandiva_core::{Category, Finding, Severity};
+        let state = test_state();
+        let id = Uuid::new_v4();
+        let finding = Finding::new(
+            "127.0.0.1:1",
+            Category::Xss,
+            Severity::Medium,
+            "t",
+            "e",
+            vec![],
+        );
+        let fid = finding.id;
+        let (sender, _rx) = broadcast::channel(16);
+        state.campaigns.write().unwrap().insert(
+            id,
+            CampaignRecord {
+                id,
+                targets_spec: "127.0.0.1:1".into(),
+                scope_spec: "127.0.0.1".into(),
+                created_at: Utc::now(),
+                status: CampaignStatus::Completed,
+                targets: vec![TargetOutcome {
+                    target: "127.0.0.1:1".into(),
+                    error: None,
+                    findings: vec![finding],
+                }],
+                graph: AttackGraph::default(),
+                sender,
+            },
+        );
+
+        let response = build_router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/campaigns/{id}/findings/{fid}/triage"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"triage":"false-positive"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let campaigns = state.campaigns.read().unwrap();
+        assert_eq!(
+            campaigns[&id].targets[0].findings[0].triage,
+            Triage::FalsePositive
+        );
     }
 
     #[tokio::test]
@@ -799,7 +1101,7 @@ mod tests {
         let mut built = test_state();
         // Rebuild with auth enabled.
         Arc::get_mut(&mut built).unwrap().auth = Some(BasicAuth::new("operator", "s3cret"));
-        let response = get(built.clone(), "/").await;
+        let response = get(built.clone(), "/api/campaigns").await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
         // Correct credentials pass.
@@ -807,7 +1109,7 @@ mod tests {
         let response = build_router(built)
             .oneshot(
                 axum::http::Request::builder()
-                    .uri("/")
+                    .uri("/api/campaigns")
                     .header(header::AUTHORIZATION, header_value)
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -839,13 +1141,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_campaign_redirects_to_detail_page() {
+    async fn api_create_campaign_returns_201() {
+        let response = build_router(test_state())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/campaigns")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"targets":"127.0.0.1:1","scope":"127.0.0.1","max_concurrency":1}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn legacy_create_campaign_redirects_to_detail_page() {
         let body = "targets=127.0.0.1:1&scope=127.0.0.1&max_concurrency=1";
         let response = build_router(test_state())
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
-                    .uri("/campaigns")
+                    .uri("/legacy/campaigns")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(axum::body::Body::from(body))
                     .unwrap(),
