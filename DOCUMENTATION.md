@@ -35,10 +35,26 @@ This is the complete reference for building, running, and operating Gandiva. For
 | Tool | Why you need it | Check it's installed |
 |---|---|---|
 | Rust (stable toolchain) | Building and running every Gandiva component | `cargo --version` |
+| Node.js + npm | Building the dashboard's React frontend (`frontend/`) | `npm --version` |
 | Docker + Docker Compose | Running the local demo target (OWASP Juice Shop) | `docker --version` |
 | A web browser | Using the dashboard (`gandiva serve`) | — |
 
-Gandiva has no other system dependencies. There is no separate JS/Node build step — the web dashboard's CSS is hand-written and its one external library (`vis-network`, for the attack graph) is loaded from a CDN at page-load time.
+The CLI (`gandiva engage` / `report generate`) needs only Rust. The **web dashboard is a React + Vite + TypeScript single-page app** in `frontend/`, so running the dashboard also requires Node/npm to produce `frontend/dist`, which the Rust server serves. Docker is only needed for the optional local demo target.
+
+### The `run.sh` helper
+
+Most tasks are wrapped by the `run.sh` script at the repo root, which builds the frontend when needed and starts things for you:
+
+```bash
+./run.sh serve                 # build the UI if missing, start the dashboard
+./run.sh scan --target T --scope S   # a one-off CLI engagement
+./run.sh demo                  # Juice Shop target + dashboard together
+./run.sh ui                    # frontend dev server with hot reload
+./run.sh build-ui              # build the frontend only
+./run.sh help
+```
+
+The sections below show the underlying `cargo` / `npm` commands so you understand what the script does.
 
 If you don't have Rust installed:
 
@@ -77,6 +93,17 @@ cargo build --workspace --release
 
 The CLI binary is named `gandiva`. After a debug build it's at `target/debug/gandiva`; after a release build, `target/release/gandiva`. You can either run it directly or use `cargo run -p gandiva-cli -- <args>` (used throughout this document, since it rebuilds automatically when you change code).
 
+**Building the dashboard frontend.** The web UI is a separate React/Vite/TypeScript app. Build it once (and after any frontend change):
+
+```bash
+cd frontend
+npm install        # first time only
+npm run build      # type-checks, then emits frontend/dist
+cd ..
+```
+
+`gandiva serve` serves the SPA from `frontend/dist` (override with `GANDIVA_FRONTEND_DIR`). If you skip this step the JSON API still works, but the SPA won't render. `./run.sh serve` does this build automatically when `frontend/dist` is missing.
+
 To check your build is healthy:
 
 ```bash
@@ -98,23 +125,27 @@ gandiva/
 │   ├── gandiva-core/          # domain types: Scope, Finding, EngagementState,
 │   │                          # FindingsStore, AttackGraph, target expansion,
 │   │                          # Markdown report rendering, progress events
-│   ├── gandiva-model/         # ModelBackend trait + a deterministic stub backend
+│   ├── gandiva-model/         # ModelBackend trait + deterministic stub AND a live
+│   │                          # Anthropic Messages API backend (ClaudeModelBackend)
 │   ├── gandiva-agent/         # Agent trait, the 4 built-in agents (Recon, VulnScan,
-│   │                          # Exploit, Report), Orchestrator, bounded-parallel
-│   │                          # multi-target campaign runner
-│   ├── gandiva-web/           # axum + askama web dashboard (server-rendered HTML,
-│   │                          # SSE live progress, attack-graph viewer, report view)
+│   │                          # Exploit, Report), pure vuln detectors, Orchestrator,
+│   │                          # bounded-parallel multi-target campaign runner
+│   ├── gandiva-web/           # axum JSON API + SSE + durable store + optional Basic
+│   │                          # auth; serves the React SPA (legacy HTML at /legacy)
 │   └── gandiva-cli/           # the `gandiva` binary — engage / report / serve
+├── frontend/                  # React + Vite + TypeScript dashboard SPA (built to dist/)
 ├── docker/
 │   ├── docker-compose.yml     # local Juice Shop demo target (127.0.0.1:3000 only)
 │   └── README.md
 ├── reports/                   # default output directory (gitignored, created on demand)
 ├── images/                    # logo etc.
+├── run.sh                     # convenience runner (serve / scan / demo / ui / build-ui)
 ├── Product.md                 # product vision / roadmap
+├── STATUS.md                  # what's actually implemented vs. the vision
 └── Readme.md                  # quick-start
 ```
 
-The pipeline run against any one target is always: **Recon → VulnScan → Exploit → Report**. Recon does a bounded TCP port scan plus an HTTP fingerprint; VulnScan runs a small number of real checks (missing security headers, reflected-XSS probe, default-credentials check); Exploit re-confirms any unconfirmed finding with a live proof-of-concept before it's reported as exploitable; Report persists findings and renders the Markdown/JSON output.
+The pipeline run against any one target is always: **Recon → VulnScan → Exploit → Report**. Recon does a bounded TCP port scan plus an HTTP fingerprint; VulnScan runs ~10 real checks via pure, unit-tested detectors in `crates/gandiva-agent/src/detectors.rs` (missing security headers, insecure cookie flags, version-banner disclosure, exposed secrets, directory listing, CORS misconfiguration, open redirect, sensitive-path exposure, a reflected-input probe, and a default-credentials check), consulting a `ModelBackend` on whether to run each; Exploit re-confirms any unconfirmed finding with a live proof-of-concept before it's reported as exploitable; Report persists findings and renders the Markdown/JSON/CSV output.
 
 ---
 
@@ -204,8 +235,10 @@ gandiva engage \
 
 On completion it prints a one-line summary (target count, failures, finding count) and writes:
 - `<reports-root>/<slug>/findings.json` and `<reports-root>/<slug>/report.md` per target
-- `<report-path>` — the aggregate Markdown report (executive summary + per-finding detail + attack-path Mermaid diagram)
-- `<report-path>`'s sibling `graph.json` — the same attack graph as machine-readable JSON
+- `<report-path>` — the aggregate **technical** Markdown report (executive summary + per-finding detail incl. CVSS/CVE/remediation + attack-path Mermaid diagram)
+- `executive.md` (sibling of `<report-path>`) — the business-language **executive** report (risk rating, affected areas, strategic recommendations; no payloads)
+- `findings.csv` (sibling of `<report-path>`) — all findings as CSV for trackers/spreadsheets
+- `graph.json` (sibling of `<report-path>`) — the same attack graph as machine-readable JSON
 
 If any target failed (most commonly a scope violation), the failures are printed to stderr with the reason, and the finding count for that target is `0` rather than silently appearing as "nothing found".
 
@@ -226,7 +259,7 @@ gandiva report generate [OPTIONS]
 gandiva report generate --findings-path ./reports/findings.json --output ./reports
 ```
 
-This report has no attack-path section (the graph is only built from a live engagement's in-memory state, not from the on-disk findings store) — use `gandiva engage`'s own output, or the dashboard's report view, if you want the graph included.
+This writes three files into `--output`: `report.md` (technical), `executive.md` (executive tier), and `findings.csv`. The Markdown report has no attack-path section (the graph is only built from a live engagement's in-memory state, not from the on-disk findings store) — use `gandiva engage`'s own output, or the dashboard's report view, if you want the graph included.
 
 ### `gandiva serve`
 
@@ -245,7 +278,17 @@ gandiva serve
 gandiva serve --addr 127.0.0.1:9000
 ```
 
-Then open the address in a browser. Stop the server with `Ctrl+C`.
+Then open the address in a browser. Stop the server with `Ctrl+C`. **Build the SPA first** (`cd frontend && npm run build`, or just use `./run.sh serve`) or the page won't render.
+
+**Environment variables** (all optional) affect `serve` and `engage`:
+
+| Variable | Effect |
+|---|---|
+| `ANTHROPIC_API_KEY` | Enables the live Claude backend for the vuln scanner's run/skip decisions. Unset → deterministic stub (scans still run). |
+| `GANDIVA_MODEL` | Model id for the live backend (default `claude-opus-5-5`). |
+| `GANDIVA_DASHBOARD_PASSWORD` | Enables HTTP Basic auth on the dashboard. User defaults to `operator`, override with `GANDIVA_DASHBOARD_USER`. |
+| `GANDIVA_FRONTEND_DIR` | Directory the dashboard serves the SPA from (default `./frontend/dist`). |
+| `RUST_LOG` | Log verbosity (`info`, `debug`, `warn`). |
 
 ---
 
@@ -282,7 +325,7 @@ cargo run -p gandiva-cli -- report generate --output ./reports
 docker compose -f docker/docker-compose.yml down
 ```
 
-Expected result against the unmodified Juice Shop image: a `SecurityMisconfiguration` finding (missing `content-security-policy` header) and a `BrokenAuthentication` finding (default admin credentials accepted) — both real, both reproducible with the exact `curl`/HTTP steps printed in the report.
+Expected result against the unmodified Juice Shop image: one or more `SecurityMisconfiguration` findings (missing security headers, and possibly insecure cookie flags or a version banner) and a `BrokenAuthentication` finding (default admin credentials accepted) — all real, all reproducible with the exact `curl`/HTTP steps printed in the report. Exact counts vary with the Juice Shop version.
 
 ---
 
@@ -328,20 +371,38 @@ There is no override flag. If you need to scan something, it must be explicitly 
 ## 10. Web dashboard
 
 ```bash
+cd frontend && npm install && npm run build && cd ..   # build the SPA once
 cargo run -p gandiva-cli -- serve --addr 127.0.0.1:8080
 ```
 
-Open `http://127.0.0.1:8080` in a browser. Pages:
+The dashboard is a **React single-page app** (`frontend/`) served by the Rust binary, backed by a JSON API. Open `http://127.0.0.1:8080`. It uses hash-based routing (`/#/campaigns/:id`) so client routes never collide with server routes.
 
-| Page | URL | What it shows |
-|---|---|---|
-| Home | `/` | A form to start a new engagement (targets, scope, max concurrency) and a table of past/current campaigns with status. |
-| Campaign detail | `/campaigns/:id` | Live status, per-target status table, findings table, attack-path graph, and a live-updating log panel (via Server-Sent Events) while the campaign runs. |
-| Report | `/campaigns/:id/report` | A dedicated, styled report view: executive summary (severity counts), the attack-path graph, and full per-finding detail (evidence + reproduction steps) — viewable as soon as the campaign exists, not just once it's finished. |
+What the UI gives you:
+- **Dashboard** — new-engagement form (targets, scope, concurrency) + campaign list with status and open/total finding counts.
+- **Campaign detail** — stat tiles, an SVG **severity donut chart**, per-target status table, and the full findings list — all updating **live over Server-Sent Events** while a scan runs, with no page reloads, plus a decoded live event log.
+- **Finding triage** — each finding has New / Acknowledged / False-positive / Fixed controls, persisted to disk (`POST /api/campaigns/:id/findings/:fid/triage`) and reflected in the open-count.
+- **Exports** — download links for the Executive `.md`, Technical `.md`, and Findings `.csv`.
+- **Theming** — persisted light/dark toggle.
 
-Submitting the form on the home page is equivalent to running `gandiva engage` with the same target/scope/concurrency values — it calls the exact same underlying campaign runner the CLI uses, so behavior (including scope enforcement) is identical between the two interfaces.
+A no-JS, server-rendered fallback dashboard remains at **`/legacy`** (and `/legacy/campaigns/:id`, `/legacy/campaigns/:id/report`).
 
-**Security note:** the dashboard binds to `127.0.0.1` by default and has no authentication. It is a local control plane for the person running scans, not a multi-user service — don't change `--addr` to bind to a non-loopback address unless you've separately secured access to it (e.g. behind a VPN or reverse proxy with auth), since anyone who can reach it can launch scans.
+### JSON API
+
+| Method & path | Purpose |
+|---|---|
+| `GET /api/campaigns` | List campaigns (id, specs, status, created_at, finding/open counts). |
+| `POST /api/campaigns` | Create + start a campaign from JSON `{targets, scope, max_concurrency?}`; returns `{id}`. |
+| `GET /api/campaigns/:id` | Campaign detail: targets, findings (with CVSS/CVE/remediation/triage), severity counts. |
+| `POST /api/campaigns/:id/findings/:finding_id/triage` | Set a finding's triage state from `{triage: "..."}`. |
+| `GET /campaigns/:id/events` | Server-Sent Events progress stream. |
+| `GET /campaigns/:id/graph.json` | Attack-path graph as JSON. |
+| `GET /campaigns/:id/{executive.md,report.md,export.csv}` | Report/CSV downloads. |
+
+Creating a campaign via the API or form is equivalent to running `gandiva engage` with the same values — it calls the exact same campaign runner, so behavior (including scope enforcement) is identical across all three interfaces.
+
+**Durability:** terminal (completed/failed) campaigns are persisted to `./reports/web/campaigns.json` and reloaded on restart, so dashboard history survives a `serve` restart. In-flight campaigns are not resumable.
+
+**Security note:** the dashboard binds to `127.0.0.1` by default. Authentication is **optional HTTP Basic auth**, off unless you set `GANDIVA_DASHBOARD_PASSWORD` (single credential; no multi-user/roles yet). Don't bind `--addr` to a non-loopback address unless you've set a password and/or put it behind a VPN or authenticated reverse proxy — anyone who can reach it can launch scans.
 
 ---
 
@@ -349,8 +410,9 @@ Submitting the form on the home page is equivalent to running `gandiva engage` w
 
 Every engagement (CLI or dashboard) produces the same three kinds of artifact:
 
-- **`findings.json`** — the raw list of findings (id, target, category, severity, title, evidence, reproduction steps, discovery timestamp), one file per target plus one aggregate file. Machine-readable, used to re-render reports later without rescanning.
-- **`report.md`** / the dashboard's report view — human-readable: an executive summary (finding counts by severity), then full technical detail per finding, then an attack-path section.
+- **`findings.json`** — the raw list of findings (id, target, category, severity, CVSS, CVE, title, evidence, reproduction steps, remediation, triage state, discovery timestamp), one file per target plus one aggregate file. Machine-readable, used to re-render reports later without rescanning. New fields are serde-optional, so older stores still load.
+- **`report.md`** (technical) and **`executive.md`** (executive) — the two report tiers. Technical has full per-finding detail (CVSS, CVE, evidence, reproduction, remediation) plus the attack-path section; executive is business-language (overall risk rating, affected areas, strategic recommendations) with no payloads.
+- **`findings.csv`** — all findings as CSV (RFC-4180 quoted) for import into trackers/spreadsheets.
 - **`graph.json`** — the attack-path graph as nodes/edges (`Target → Recon → Finding → Confirmed`). Built strictly from steps that actually executed — there are no fabricated cross-target or "could lead to" edges; if it's in the graph, Gandiva actually did it.
 
 Severity levels, low to high: `Info`, `Low`, `Medium`, `High`, `Critical`. A finding's title containing "(unconfirmed)" means VulnScan detected a signal but Exploit either hasn't run yet or couldn't reproduce it live; "Confirmed ... (exploitable)" means the Exploit agent independently re-verified it with a real proof-of-concept.
@@ -436,7 +498,10 @@ Yes, if you have explicit authorization. Set `--target` and `--scope` to the act
 The Exploit agent only re-runs the specific PoC it knows about (currently a reflected-XSS replay) against findings explicitly marked "(unconfirmed)". Other finding types (e.g. missing headers, default creds) are reported directly by VulnScan since they're already concrete evidence, not signals needing confirmation.
 
 **Where do I change which checks run?**
-Each agent lives in `crates/gandiva-agent/src/agents/` (`recon.rs`, `vulnscan.rs`, `exploit.rs`, `report.rs`). They're plain Rust implementing the `Agent` trait — there's no plugin system yet, so adding a check means adding code there.
+The vuln checks are **pure detectors** in `crates/gandiva-agent/src/detectors.rs` (unit-tested, I/O-free), orchestrated by the agents in `crates/gandiva-agent/src/agents/` (`recon.rs`, `vulnscan.rs`, `exploit.rs`, `report.rs`). They're plain Rust implementing the `Agent` trait — there's no plugin system yet, so adding a check means adding a detector + wiring it in `vulnscan.rs`.
 
 **Does the model backend call out to a real LLM?**
-Not yet. `gandiva-model::StubModelBackend` is a deterministic stand-in (it always returns `"run"`), wired behind the `ModelBackend` trait so a real backend can be substituted later without touching agent code.
+Yes, when configured. `gandiva-model::ClaudeModelBackend` calls the Anthropic Messages API (raw HTTP, since Rust has no official SDK) and is used automatically when `ANTHROPIC_API_KEY` is set, defaulting to `claude-opus-5-5` (`GANDIVA_MODEL` to override). Without a key, `StubModelBackend` (a deterministic stand-in that returns `"run"`) is used, so scans still work offline. Both sit behind the `ModelBackend` trait, so agent code is unchanged either way. Today the model only makes per-check run/skip decisions — not yet full adaptive planning or exploit chaining.
+
+**How do I work on the frontend?**
+`cd frontend && npm run dev` starts Vite with hot reload; it proxies `/api` and the SSE/export routes to a `gandiva serve` running on `:8080`. Build for production with `npm run build` (or `./run.sh build-ui`). `frontend/dist` is gitignored — it's a build artifact, so a fresh clone must build it before the dashboard shows the SPA.
